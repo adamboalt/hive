@@ -10,6 +10,7 @@ import { actorMiddleware } from "./middleware/auth.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import { privateHostnameGuard, resolvePrivateHostnameAllowSet } from "./middleware/private-hostname-guard.js";
 import { healthRoutes } from "./routes/health.js";
+import { vitalsRoutes } from "./routes/vitals.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { agentRoutes } from "./routes/agents.js";
@@ -38,6 +39,7 @@ import { llmRoutes } from "./routes/llms.js";
 import { authRoutes } from "./routes/auth.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
+import { hiveBootstrapRoutes } from "./routes/hive-bootstrap.js";
 import { pluginRoutes } from "./routes/plugins.js";
 import { adapterRoutes } from "./routes/adapters.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
@@ -54,6 +56,7 @@ import { buildHostServices, flushPluginLogBuffer } from "./services/plugin-host-
 import { createPluginEventBus } from "./services/plugin-event-bus.js";
 import { setPluginEventBus } from "./services/activity-log.js";
 import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
+import { createColonyBackupScheduler } from "./services/colony-backup-scheduler.js";
 import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
 import { pluginRegistryService } from "./services/plugin-registry.js";
 import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
@@ -132,6 +135,23 @@ export async function createApp(
     pluginMigrationDb?: Db;
     pluginWorkerManager?: PluginWorkerManager;
     betterAuthHandler?: express.RequestHandler;
+    /**
+     * Better-auth instance used by the Hive control-plane bootstrap endpoint
+     * to programmatically create the CEO user + session. Only required when
+     * running in `authenticated` mode; in `local_trusted` mode this is unused.
+     */
+    betterAuth?: {
+      api: {
+        signUpEmail: (input: {
+          body: { name: string; email: string; password: string };
+          asResponse?: boolean;
+        }) => Promise<unknown>;
+        signInEmail: (input: {
+          body: { email: string; password: string };
+          asResponse?: boolean;
+        }) => Promise<unknown>;
+      };
+    };
     resolveSession?: (req: ExpressRequest) => Promise<BetterAuthSessionResult | null>;
   },
 ) {
@@ -187,6 +207,10 @@ export async function createApp(
       companyDeletionEnabled: opts.companyDeletionEnabled,
     }),
   );
+  // Hive gateway vitals collector polls this every 60s. Token-gated
+  // by HIVE_BOOTSTRAP_SECRET. Mounted under /v1/health so the admin
+  // dashboard URL stays stable as the rest of the colony API evolves.
+  api.use("/v1/health", vitalsRoutes(db));
   api.use("/companies", companyRoutes(db, opts.storageService));
   api.use(companySkillRoutes(db));
   api.use(agentRoutes(db, { pluginWorkerManager: workerManager }));
@@ -290,6 +314,9 @@ export async function createApp(
       allowedHostnames: opts.allowedHostnames,
     }),
   );
+  if (opts.betterAuth) {
+    api.use(hiveBootstrapRoutes(db, { auth: opts.betterAuth }));
+  }
   app.use("/api", api);
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
@@ -414,6 +441,8 @@ export async function createApp(
       logger.error({ err }, "Failed to flush pending feedback exports");
     });
   }
+  const colonyBackupScheduler = createColonyBackupScheduler();
+  colonyBackupScheduler.start();
   void toolDispatcher.initialize().catch((err) => {
     logger.error({ err }, "Failed to initialize plugin tool dispatcher");
   });
@@ -435,6 +464,7 @@ export async function createApp(
   });
   process.once("exit", () => {
     if (feedbackExportTimer) clearInterval(feedbackExportTimer);
+    colonyBackupScheduler.stop();
     devWatcher?.close();
     viteHtmlRenderer?.dispose();
     hostServiceCleanup.disposeAll();
